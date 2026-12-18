@@ -25,7 +25,25 @@ app.post(
         message: "Missing webhook signature headers",
       });
     }
+   if (!/^\d+$/.test(timestamp)) {
+  return res.status(400).json({
+    success: false,
+    message: "Invalid timestamp",
+  });
+}
 
+const currentTime = Math.floor(Date.now() / 1000);
+const requestTime = Number(timestamp);
+
+if (
+  !Number.isSafeInteger(requestTime) ||
+  Math.abs(currentTime - requestTime) > 300
+) {
+  return res.status(401).json({
+    success: false,
+    message: "Expired or invalid webhook timestamp",
+  });
+}
     if (!Buffer.isBuffer(req.body)) {
       return res.status(400).json({
         success: false,
