@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import pool from "../db/pool.js";
 import type { WebhookResult } from "./webhook.service.js";
+import { ApiError } from "../utils/api-error.js";
 interface ClaimedDelivery {
   id: string;
   event_id: string;
@@ -22,7 +23,14 @@ interface DeliveryCompletion {
   attemptNumber: number;
   retryDelaySeconds: number | null;
 }
-
+interface ReplayedDelivery {
+  id: string;
+  event_id: string;
+  endpoint_id: string;
+  status: "pending";
+  attempt_count: number;
+  next_attempt_at: Date;
+}
 const RETRY_DELAYS = [
   30,      // After attempt 1
   120,     // After attempt 2
@@ -272,4 +280,235 @@ export async function completeDeliveryAttempt(
   } finally {
     client.release();
   }
+}
+export async function replayDelivery(
+  tenantId: string,
+  deliveryId: string
+): Promise<ReplayedDelivery> {
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    // 1. Find and lock the delivery.
+    const result = await client.query<{
+      status: string;
+    }>(
+      `
+        SELECT status
+        FROM deliveries
+        WHERE id = $1
+          AND tenant_id = $2
+        FOR UPDATE
+      `,
+      [deliveryId, tenantId]
+    );
+
+    const delivery = result.rows[0];
+
+    // 2. Check whether the delivery exists.
+    if (!delivery) {
+      throw new ApiError(404, "Delivery not found");
+    }
+
+    // 3. Only dead deliveries can be replayed.
+    if (delivery.status !== "dead") {
+      throw new ApiError(
+        409,
+        "Only dead deliveries can be replayed"
+      );
+    }
+
+    // 4. Reset the delivery.
+    const updateResult = await client.query<ReplayedDelivery>(
+      `
+        UPDATE deliveries
+        SET status = 'pending',
+            attempt_count = 0,
+            next_attempt_at = NOW(),
+            locked_until = NULL,
+            last_status_code = NULL,
+            delivered_at = NULL
+        WHERE id = $1
+          AND tenant_id = $2
+        RETURNING
+          id,
+          event_id,
+          endpoint_id,
+          status,
+          attempt_count,
+          next_attempt_at
+      `,
+      [deliveryId, tenantId]
+    );
+
+    // 5. Commit the transaction.
+    await client.query("COMMIT");
+
+    return updateResult.rows[0]!;
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+export async function replayFailedDeliveries(
+    tenantId: string,
+    endpointId: string
+) {
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        const endpoint = await client.query(
+            `SELECT id
+             FROM endpoints
+             WHERE id = $1 AND tenant_id = $2`,
+            [endpointId, tenantId]
+        );
+
+        if (endpoint.rowCount === 0) {
+            throw new ApiError(404, "Endpoint not found");
+        }
+
+        const result = await client.query(
+            `UPDATE deliveries
+             SET
+                 status = 'pending',
+                 attempt_count = 0,
+                 next_attempt_at = NOW(),
+                 locked_until = NULL,
+                 last_status_code = NULL,
+                 delivered_at = NULL
+             WHERE endpoint_id = $1
+                 AND tenant_id = $2
+                 AND status = 'dead'
+             RETURNING id`,
+            [endpointId, tenantId]
+        );
+
+        await client.query("COMMIT");
+
+        return {
+            endpointId,
+            replayedCount: result.rowCount
+        };
+
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+type DeliveryFilters = {
+  status?: "pending" | "in_flight" | "delivered" | "dead";
+  endpointId?: string;
+  eventId?: string;
+  limit: number;
+  offset: number;
+};
+
+export async function listDeliveries(
+  tenantId: string,
+  filters: DeliveryFilters
+) {
+  const conditions: string[] = ["d.tenant_id = $1"];
+  const values: (string | number)[] = [tenantId];
+
+  if (filters.status) {
+    values.push(filters.status);
+    conditions.push(`d.status = $${values.length}`);
+  }
+
+  if (filters.endpointId) {
+    values.push(filters.endpointId);
+    conditions.push(`d.endpoint_id = $${values.length}`);
+  }
+
+  if (filters.eventId) {
+    values.push(filters.eventId);
+    conditions.push(`d.event_id = $${values.length}`);
+  }
+
+  values.push(filters.limit);
+  const limitIndex = values.length;
+
+  values.push(filters.offset);
+  const offsetIndex = values.length;
+
+  const result = await pool.query(
+    `
+    SELECT
+      d.id,
+      d.event_id,
+      d.endpoint_id,
+      d.status,
+      d.attempt_count,
+      d.next_attempt_at,
+      d.last_status_code,
+      d.delivered_at
+    FROM deliveries d
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY d.id DESC
+    LIMIT $${limitIndex}
+    OFFSET $${offsetIndex}
+    `,
+    values
+  );
+
+  return result.rows;
+}
+export async function getDeliveryById(
+  tenantId: string,
+  deliveryId: string
+) {
+  const result = await pool.query(
+    `
+    SELECT
+      id,
+      event_id,
+      endpoint_id,
+      status,
+      attempt_count,
+      next_attempt_at,
+      last_status_code,
+      delivered_at
+    FROM deliveries
+    WHERE id = $1
+      AND tenant_id = $2
+    `,
+    [deliveryId, tenantId]
+  );
+
+  return result.rows[0] ?? null;
+}
+export async function getDeliveryAttempts(
+  tenantId: string,
+  deliveryId: string
+) {
+  const result = await pool.query(
+    `
+      SELECT
+        da.id,
+        da.delivery_id,
+        da.status_code,
+        da.latency_ms,
+        da.response_body,
+        da.error_message,
+        da.attempted_at
+      FROM delivery_attempts da
+      JOIN deliveries d
+        ON da.delivery_id = d.id
+      WHERE d.id = $1
+        AND d.tenant_id = $2
+      ORDER BY da.attempted_at DESC, da.id DESC
+    `,
+    [deliveryId, tenantId]
+  );
+
+  return result.rows;
 }

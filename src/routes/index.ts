@@ -6,7 +6,7 @@ import authRouter from "./auth.routes.js";
 import endpointRouter from "./endpoint.routes.js";
 import eventRouter from "./event.routes.js";
 import subscriptionRouter from "./subscription.routes.js";
-
+import deliveryRouter from "./delivery.routes.js";
 const router = Router();
 
 // HEALTH CHECK
@@ -23,5 +23,8 @@ router.use("/api/v1", eventRouter);
 
 // SUBSCRIPTION MANAGEMENT ROUTES
 router.use("/api/v1", subscriptionRouter);
+    
+// DELIVERY MANAGEMENT ROUTES
+router.use("/api/v1/deliveries", deliveryRouter);
 
 export default router;

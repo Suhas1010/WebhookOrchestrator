@@ -1,5 +1,5 @@
 import { Router } from "express";
-
+import { replayFailedDeliveriesController } from "../controllers/delivery.controller.js";
 import {
   createEndpointController,
   listEndpointsController,
@@ -8,7 +8,7 @@ import {
   deleteEndpointController,
 } from "../controllers/endpoint.controller.js";
 
-import { authenticateApiKeyMiddleware } from "../middleware/auth.middleware.js";
+import { authenticateApiKeyMiddleware, authenticateJwt } from "../middleware/auth.middleware.js";
 
 const router = Router();
 
@@ -46,5 +46,9 @@ router.delete(
   authenticateApiKeyMiddleware,
   deleteEndpointController
 );
-
+router.post(
+    "/:id/replay-failed",
+    authenticateJwt,
+    replayFailedDeliveriesController
+);
 export default router;
